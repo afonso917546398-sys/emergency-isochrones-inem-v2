@@ -76,7 +76,11 @@ const state = {
   searchMarker: null,
   unitRoutes:  [],                        // [{ name, layer, color }]  max 5
   hospRoutes:  [],                        // [{ name, layer, color }]  max 3
+  isRefining:  false,                     // true while ORS refinement is in progress
 };
+
+const _orsCache   = new Map(); // session cache: "lat4,lon4" → {allUnitETAs, allHospETAs}
+const _routeCache = new Map(); // session cache: "fromLat4,fromLon4→toLat4,toLon4:sg" → GeoJSON feature
 
 // ===================== DATA =====================
 function parseUnits() {
@@ -104,6 +108,21 @@ const allUnits     = typeof ISOCHRONE_DATA !== 'undefined' ? parseUnits()     : 
 const allHospitals = typeof ISOCHRONE_DATA !== 'undefined' ? parseHospitals() : [];
 
 let _postalLines = null; // cached split of POSTAL_DATA (lazy, one-time)
+
+// Dynamically load a script once; concurrent or repeated calls share the same Promise.
+const _scriptPromises = new Map();
+function loadScript(src) {
+  if (_scriptPromises.has(src)) return _scriptPromises.get(src);
+  const p = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload  = resolve;
+    s.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(s);
+  });
+  _scriptPromises.set(src, p);
+  return p;
+}
 
 // ===================== MAP =====================
 const map = L.map('map', { center: MAP_CENTER, zoom: MAP_ZOOM, zoomControl: false });
@@ -224,7 +243,7 @@ function renderResults() {
     <span class="recalc-bar-label">
       ${sourceSummary || '<strong>ORS</strong> · rede viária real'}
     </span>
-    <button class="recalc-btn" id="recalc-btn">
+    <button class="recalc-btn" id="recalc-btn" ${state.isRefining ? 'disabled' : ''}>
       <svg viewBox="0 0 24 24" fill="none">
         <path d="M23 4v6h-6M1 20v-6h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
         <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -272,51 +291,6 @@ function renderResults() {
   html += '</div>';
 
   panel.innerHTML = html;
-
-  // Bind clicks
-  panel.querySelectorAll('.result-row').forEach(row => {
-    row.addEventListener('click', async e => {
-      if (e.target.closest('.result-route-btn')) return;
-      const btn = row.querySelector('.result-route-btn');
-      if (!btn) return;
-      await handleRouteToggle(btn.dataset.name, btn.dataset.rtype, parseFloat(btn.dataset.lat), parseFloat(btn.dataset.lon));
-      renderResults();
-    });
-  });
-
-  panel.querySelectorAll('.result-route-btn').forEach(btn => {
-    btn.addEventListener('click', async e => {
-      e.stopPropagation();
-      await handleRouteToggle(btn.dataset.name, btn.dataset.rtype, parseFloat(btn.dataset.lat), parseFloat(btn.dataset.lon));
-      renderResults();
-    });
-  });
-
-  // Recalculate button
-  const recalcBtn = document.getElementById('recalc-btn');
-  if (recalcBtn) {
-    recalcBtn.addEventListener('click', async () => {
-      if (!state.lastSearch || recalcBtn.disabled) return;
-      const originalHTML = recalcBtn.innerHTML;
-      recalcBtn.disabled = true;
-      recalcBtn.classList.add('loading');
-      recalcBtn.innerHTML = 'A calcular…';
-
-      clearAllRoutes();
-      showStatus('A recalcular via ORS…');
-
-      const { allUnitETAs, allHospETAs } = computeInstantETAs(state.lastSearch.lat, state.lastSearch.lon);
-      state.lastSearch.allUnitETAs = allUnitETAs;
-      state.lastSearch.allHospETAs = allHospETAs;
-      renderResults();
-
-      refineWithORS(state.lastSearch.lat, state.lastSearch.lon).finally(() => {
-        recalcBtn.disabled = false;
-        recalcBtn.classList.remove('loading');
-        recalcBtn.innerHTML = originalHTML;
-      });
-    });
-  }
 }
 
 function resultRowHTML(name, typeLabel, color, mins, km, rtype, isActive, routeColor, lat, lon, isHosp = false, source = 'ors', avgFactor = null) {
@@ -506,37 +480,42 @@ function computeSegmentETA(feature, subGroup, hour) {
 }
 
 async function fetchRoute(fromLat, fromLon, toLat, toLon, color, subGroup = 'aem') {
+  const cacheKey = `${fromLat.toFixed(4)},${fromLon.toFixed(4)}→${toLat.toFixed(4)},${toLon.toFixed(4)}:${subGroup}`;
+  let cached = _routeCache.get(cacheKey);
+
   try {
-    const body = {
-      coordinates: [[fromLon, fromLat], [toLon, toLat]],
-      preference:  'fastest',
-      extra_info:  ['steepness', 'waycategory']
-    };
+    if (!cached) {
+      const body = {
+        coordinates: [[fromLon, fromLat], [toLon, toLat]],
+        preference:  'fastest',
+        extra_info:  ['steepness', 'waycategory']
+      };
 
-    const resp = await fetch(`${ORS_BASE}/directions/driving-car/geojson`, {
-      method: 'POST',
-      headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
+      const resp = await fetch(`${ORS_BASE}/directions/driving-car/geojson`, {
+        method: 'POST',
+        headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
 
-    if (!resp.ok) throw new Error('ORS directions ' + resp.status);
-    const gj = await resp.json();
-    const features = gj.features || [];
-    if (features.length === 0) throw new Error('No features');
+      if (!resp.ok) throw new Error('ORS directions ' + resp.status);
+      const gj = await resp.json();
+      const features = gj.features || [];
+      if (features.length === 0) throw new Error('No features');
 
-    const primary = features[0];
-    const layer = L.geoJSON(primary, {
+      cached = { feature: features[0], segResult: computeSegmentETA(features[0], subGroup, state.timeOfDay) };
+      _routeCache.set(cacheKey, cached);
+    }
+
+    const layer = L.geoJSON(cached.feature, {
       style: { color, weight: 4, opacity: 0.92, lineJoin: 'round' }
     }).addTo(map);
-
-    const segResult = computeSegmentETA(primary, subGroup, state.timeOfDay);
     try { map.fitBounds(layer.getBounds(), { padding: [50, 50], maxZoom: 14 }); } catch(_) {}
 
     return {
       layer,
-      etaMin:    segResult?.etaMin   ?? null,
-      distKm:    segResult?.distKm   ?? null,
-      avgFactor: segResult?.avgFactor ?? null
+      etaMin:    cached.segResult?.etaMin    ?? null,
+      distKm:    cached.segResult?.distKm    ?? null,
+      avgFactor: cached.segResult?.avgFactor ?? null
     };
 
   } catch (_) {
@@ -617,6 +596,16 @@ function computeInstantETAs(destLat, destLon) {
 }
 
 function refineWithORS(destLat, destLon) {
+  const cacheKey  = `${destLat.toFixed(4)},${destLon.toFixed(4)}`;
+  const cached    = _orsCache.get(cacheKey);
+  if (cached) {
+    state.lastSearch.allUnitETAs = cached.allUnitETAs.map(e => ({ ...e }));
+    state.lastSearch.allHospETAs = cached.allHospETAs.map(e => ({ ...e }));
+    state.lastSearch.allUnitETAs.sort((a, b) => a.etaMin - b.etaMin);
+    renderResults();
+    return Promise.resolve();
+  }
+
   // Stage 1: VMER + SIV in background
   const searchId    = state.lastSearch;
   const stage1Units = allUnits.filter(u => u.subGroup !== 'aem');
@@ -646,6 +635,12 @@ function refineWithORS(destLat, destLon) {
         if (idx >= 0) state.lastSearch.allUnitETAs[idx] = r; else state.lastSearch.allUnitETAs.push(r);
       });
       state.lastSearch.allUnitETAs.sort((a, b) => a.etaMin - b.etaMin);
+      // Store in session cache (cap at 20 entries)
+      if (_orsCache.size >= 20) _orsCache.delete(_orsCache.keys().next().value);
+      _orsCache.set(cacheKey, {
+        allUnitETAs: state.lastSearch.allUnitETAs.map(e => ({ ...e })),
+        allHospETAs: state.lastSearch.allHospETAs.map(e => ({ ...e }))
+      });
       renderResults();
       hideStatus();
     }).catch(() => { hideStatus(); });
@@ -930,11 +925,14 @@ async function doSearch(query) {
       results.push({ label: `${lat.toFixed(5)}, ${lon.toFixed(5)}`, sub: 'Coordenadas GPS', lat, lon, score: 99 });
   }
 
-  // 2. Postal code — CTT local lookup (instant)
+  // 2. Postal code — CTT local lookup (instant after first load)
   const cpMatch = query.replace(/\s/g, '').match(/^(\d{4})-?(\d{3})?$/);
   if (cpMatch) {
     const cp4 = cpMatch[1], cp3 = cpMatch[2] || '';
     const fullCp = cp3 ? `${cp4}-${cp3}` : cp4;
+    if (typeof POSTAL_DATA === 'undefined') {
+      await loadScript('postal.js').catch(() => {});
+    }
     if (typeof POSTAL_DATA !== 'undefined') {
       // Always search full POSTAL_DATA, whether cp3 is present or not
       // For CP4-only (e.g. "3050"), fullCp="3050" matches all "3050-xxx" entries
@@ -1056,10 +1054,14 @@ function selectResult(r) {
 
   const filtered = getFilteredUnits();
   showStatus(`${filtered.length} meios · ${allHospETAs.length} hospitais — a refinar…`);
+  state.isRefining = true;
   renderResults();
 
   // ORS refinement fires in background — never blocks render
-  refineWithORS(r.lat, r.lon);
+  refineWithORS(r.lat, r.lon).finally(() => {
+    state.isRefining = false;
+    renderResults();
+  });
 }
 
 // ===================== MOBILE SIDEBAR =====================
@@ -1105,4 +1107,47 @@ window.addEventListener('DOMContentLoaded', () => {
   initTimeOfDay();
   initAbout();
   renderResults(); // show placeholder
+
+  // Delegated click handler for the results panel — set up once, survives innerHTML rebuilds
+  const panel = document.getElementById('results-panel');
+  panel.addEventListener('click', async e => {
+    // Route button (arrow icon)
+    const routeBtn = e.target.closest('.result-route-btn');
+    if (routeBtn) {
+      e.stopPropagation();
+      await handleRouteToggle(routeBtn.dataset.name, routeBtn.dataset.rtype,
+        parseFloat(routeBtn.dataset.lat), parseFloat(routeBtn.dataset.lon));
+      renderResults();
+      return;
+    }
+    // Row click (anywhere except route button)
+    const row = e.target.closest('.result-row');
+    if (row) {
+      const btn = row.querySelector('.result-route-btn');
+      if (btn) {
+        await handleRouteToggle(btn.dataset.name, btn.dataset.rtype,
+          parseFloat(btn.dataset.lat), parseFloat(btn.dataset.lon));
+        renderResults();
+      }
+      return;
+    }
+    // Recalculate button
+    if (e.target.closest('#recalc-btn') && !state.isRefining && state.lastSearch) {
+      state.isRefining = true;
+      clearAllRoutes();
+      _orsCache.delete(`${state.lastSearch.lat.toFixed(4)},${state.lastSearch.lon.toFixed(4)}`);
+      showStatus('A recalcular via ORS…');
+      const { allUnitETAs, allHospETAs } = computeInstantETAs(state.lastSearch.lat, state.lastSearch.lon);
+      state.lastSearch.allUnitETAs = allUnitETAs;
+      state.lastSearch.allHospETAs = allHospETAs;
+      renderResults();
+      refineWithORS(state.lastSearch.lat, state.lastSearch.lon).finally(() => {
+        state.isRefining = false;
+        renderResults();
+      });
+    }
+  });
+
+  // Preload grid_etas.js in background — used on first search, not needed at startup
+  if (typeof GRID_ETAS === 'undefined') loadScript('grid_etas.js').catch(() => {});
 });
