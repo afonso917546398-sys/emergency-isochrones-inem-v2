@@ -103,6 +103,8 @@ function parseHospitals() {
 const allUnits     = typeof ISOCHRONE_DATA !== 'undefined' ? parseUnits()     : [];
 const allHospitals = typeof ISOCHRONE_DATA !== 'undefined' ? parseHospitals() : [];
 
+let _postalLines = null; // cached split of POSTAL_DATA (lazy, one-time)
+
 // ===================== MAP =====================
 const map = L.map('map', { center: MAP_CENTER, zoom: MAP_ZOOM, zoomControl: false });
 
@@ -294,9 +296,11 @@ function renderResults() {
   const recalcBtn = document.getElementById('recalc-btn');
   if (recalcBtn) {
     recalcBtn.addEventListener('click', async () => {
-      if (!state.lastSearch) return;
+      if (!state.lastSearch || recalcBtn.disabled) return;
+      const originalHTML = recalcBtn.innerHTML;
+      recalcBtn.disabled = true;
       recalcBtn.classList.add('loading');
-      recalcBtn.textContent = 'A calcular…';
+      recalcBtn.innerHTML = 'A calcular…';
 
       clearAllRoutes();
       showStatus('A recalcular via ORS…');
@@ -306,7 +310,11 @@ function renderResults() {
       state.lastSearch.allHospETAs = allHospETAs;
       renderResults();
 
-      refineWithORS(state.lastSearch.lat, state.lastSearch.lon);
+      refineWithORS(state.lastSearch.lat, state.lastSearch.lon).finally(() => {
+        recalcBtn.disabled = false;
+        recalcBtn.classList.remove('loading');
+        recalcBtn.innerHTML = originalHTML;
+      });
     });
   }
 }
@@ -569,7 +577,7 @@ async function fetchWithTimeout(url, options, timeoutMs = 8000) {
 function computeInstantETAs(destLat, destLon) {
   // Grid ETAs — synchronous, no network, instant
   let unitETAs = [];
-  if (typeof GRID_ETA_DATA !== 'undefined') {
+  if (typeof GRID_ETAS !== 'undefined') {
     unitETAs = computeGridETAs(destLat, destLon, allUnits);
   }
   // Seed any units missing from grid with straight-line estimate
@@ -614,7 +622,7 @@ function refineWithORS(destLat, destLon) {
   const stage1Units = allUnits.filter(u => u.subGroup !== 'aem');
   const stage2Units = allUnits.filter(u => u.subGroup === 'aem');
 
-  Promise.all([
+  return Promise.all([
     computeORSETAs(destLat, destLon, stage1Units).catch(() => null),
     computeHospitalETAs(destLat, destLon).catch(() => null)
   ]).then(([ors1, orsHosps]) => {
@@ -631,7 +639,7 @@ function refineWithORS(destLat, destLon) {
     renderResults();
 
     // Stage 2: AEM
-    computeORSETAs(destLat, destLon, stage2Units).then(ors2 => {
+    return computeORSETAs(destLat, destLon, stage2Units).then(ors2 => {
       if (state.lastSearch !== searchId || !ors2) { hideStatus(); return; }
       ors2.forEach(r => {
         const idx = state.lastSearch.allUnitETAs.findIndex(e => e.name === r.name);
@@ -645,10 +653,10 @@ function refineWithORS(destLat, destLon) {
 }
 
 function computeGridETAs(destLat, destLon, units) {
-  if (!GRID_ETA_DATA?.destinations || !GRID_ETA_DATA?.origins) return [];
-  const dests   = GRID_ETA_DATA.destinations;
-  const origins = GRID_ETA_DATA.origins;
-  const matrix  = GRID_ETA_DATA.durations;
+  if (!GRID_ETAS?.destinations || !GRID_ETAS?.origins) return [];
+  const dests   = GRID_ETAS.destinations;
+  const origins = GRID_ETAS.origins;
+  const matrix  = GRID_ETAS.durations;
 
   // 3 nearest grid destination points
   const sorted = dests
@@ -758,7 +766,7 @@ async function computeHospitalETAs(destLat, destLon) {
     }
   } catch (_) {
     candidates.forEach(h => {
-      h.etaMin = estimateETA(destLat, destLon, h);
+      h.etaMin = estimateETA(destLat, destLon, h, HOSPITAL_SPEED_FACTOR);
       h.distKm = h.distKm * 1.45;
       h.source = 'estimate';
     });
@@ -930,13 +938,15 @@ async function doSearch(query) {
     if (typeof POSTAL_DATA !== 'undefined') {
       // Always search full POSTAL_DATA, whether cp3 is present or not
       // For CP4-only (e.g. "3050"), fullCp="3050" matches all "3050-xxx" entries
-      const lines = POSTAL_DATA.split('\n');
+      if (!_postalLines) _postalLines = POSTAL_DATA.split('\n');
       let count = 0;
-      for (const line of lines) {
+      for (const line of _postalLines) {
         if (!line.trim()) continue;
         const [cp, loc, lat, lon] = line.split('|');
         if (cp && cp.startsWith(fullCp)) {
-          results.push({ label: `${cp} — ${loc}`, sub: 'Código Postal CTT', lat: parseFloat(lat), lon: parseFloat(lon), score: 99 });
+          const parsedLat = parseFloat(lat), parsedLon = parseFloat(lon);
+          if (isNaN(parsedLat) || isNaN(parsedLon)) continue;
+          results.push({ label: `${cp} — ${loc}`, sub: 'Código Postal CTT', lat: parsedLat, lon: parsedLon, score: 99 });
           if (++count >= 8) break;
         }
       }
