@@ -83,6 +83,8 @@ function parseUnits() {
   (ISOCHRONE_DATA.aem_codu_centro || []).forEach(b => {
     if (b.name.startsWith('AE'))
       units.push({ name: b.name, lat: b.lat, lon: b.lon, subGroup: 'aem',  typeLabel: 'AEM',  color: '#69f0ae' });
+    else if (b.name.startsWith('LSI'))
+      units.push({ name: b.name, lat: b.lat, lon: b.lon, subGroup: 'vmer', typeLabel: 'VMER', color: '#00e676' });
     else if (b.name.startsWith('SI'))
       units.push({ name: b.name, lat: b.lat, lon: b.lon, subGroup: 'siv',  typeLabel: 'SIV',  color: '#1de9b6' });
   });
