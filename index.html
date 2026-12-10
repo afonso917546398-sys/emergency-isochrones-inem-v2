@@ -79,7 +79,7 @@
 
     <!-- Footer -->
     <div class="sidebar-footer">
-      ORS/OSM · perfil viário + factor veículo + hora
+      OSRM/OSM · rede viária + factor veículo + hora
     </div>
   </aside>
 
@@ -127,12 +127,12 @@
         </div>
 
         <div class="about-step">
-          <span class="about-badge">ORS</span>
+          <span class="about-badge">OSRM</span>
           <div>
             <strong>Rede viária real</strong> — actualiza o painel em 3–10&nbsp;s<br>
-            Tempo de percurso real calculado pelo OpenRouteService para a rede rodoviária.<br>
-            O tempo ORS (velocidade civil) é corrigido pelo factor de emergência de cada meio:<br>
-            VMER ÷&nbsp;1.30 · SIV/AEM ÷&nbsp;1.07 · Transporte hospitalar ÷&nbsp;0.85 (sem sirene, condução suave).<br>
+            Tempo de percurso calculado pelo OSRM (OpenStreetMap) para a rede rodoviária real.<br>
+            O tempo base (velocidade civil) é corrigido pelo factor de emergência de cada meio:<br>
+            VMER/LSIV ÷&nbsp;1.30 · SIV/AEM ÷&nbsp;1.07 · Transporte hospitalar ÷&nbsp;0.85 (sem sirene, condução suave).<br>
             VMER+SIV calculados primeiro; AEM carregado a seguir em segundo plano.
           </div>
         </div>
@@ -159,7 +159,7 @@
           </tbody>
         </table>
         <p class="about-note">Declive moderado reduz ×0.88–0.82 · Declive acentuado ×0.80–0.72 · Hora de ponta urbana até ×0.82</p>
-        <p class="about-note">Factores aplicados apenas no cálculo de rota. ORS usa factor global por tipo de meio.</p>
+        <p class="about-note">Factores aplicados apenas no cálculo de rota. OSRM usa factor global por tipo de meio.</p>
       </section>
 
       <section class="about-section">
@@ -175,7 +175,7 @@
         <h3>Fontes</h3>
         <ul>
           <li>Bases INEM Centro (CODU) · Hospitais SNS Centro</li>
-          <li>Cartografia OSM · Roteamento OpenRouteService · Códigos postais CTT</li>
+          <li>Cartografia OSM · Roteamento OSRM (router.project-osrm.org) · Códigos postais CTT</li>
         </ul>
       </section>
     </div>
