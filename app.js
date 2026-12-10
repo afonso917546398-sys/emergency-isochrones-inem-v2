@@ -6,8 +6,7 @@
 'use strict';
 
 // ===================== CONFIG =====================
-const ORS_API_KEY = 'eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjllZWUxY2ZjM2IzYTQwY2RhZTRjMDA0MTA0MzZkODE3IiwiaCI6Im11cm11cjY0In0=';
-const ORS_BASE    = 'https://api.openrouteservice.org/v2';
+const OSRM_BASE   = 'https://router.project-osrm.org';
 const MAP_CENTER  = [40.15, -8.15];
 const MAP_ZOOM    = 8;
 
@@ -499,37 +498,25 @@ function computeSegmentETA(feature, subGroup, hour) {
 
 async function fetchRoute(fromLat, fromLon, toLat, toLon, color, subGroup = 'aem') {
   try {
-    const body = {
-      coordinates: [[fromLon, fromLat], [toLon, toLat]],
-      preference:  'fastest',
-      extra_info:  ['steepness', 'waycategory']
-    };
+    const coords = `${fromLon},${fromLat};${toLon},${toLat}`;
+    const url    = `${OSRM_BASE}/route/v1/driving/${coords}?overview=full&geometries=geojson`;
+    const resp   = await fetchWithTimeout(url, {}, 10000);
+    if (!resp.ok) throw new Error('OSRM route ' + resp.status);
+    const data = await resp.json();
+    if (data.code !== 'Ok' || !data.routes?.length) throw new Error('No route');
 
-    const resp = await fetch(`${ORS_BASE}/directions/driving-car/geojson`, {
-      method: 'POST',
-      headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-
-    if (!resp.ok) throw new Error('ORS directions ' + resp.status);
-    const gj = await resp.json();
-    const features = gj.features || [];
-    if (features.length === 0) throw new Error('No features');
-
-    const primary = features[0];
-    const layer = L.geoJSON(primary, {
+    const route   = data.routes[0];
+    const feature = { type: 'Feature', geometry: route.geometry, properties: {} };
+    const layer   = L.geoJSON(feature, {
       style: { color, weight: 4, opacity: 0.92, lineJoin: 'round' }
     }).addTo(map);
-
-    const segResult = computeSegmentETA(primary, subGroup, state.timeOfDay);
     try { map.fitBounds(layer.getBounds(), { padding: [50, 50], maxZoom: 14 }); } catch(_) {}
 
-    return {
-      layer,
-      etaMin:    segResult?.etaMin   ?? null,
-      distKm:    segResult?.distKm   ?? null,
-      avgFactor: segResult?.avgFactor ?? null
-    };
+    const sf     = SPEED_FACTOR_BY_TYPE[subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
+    const etaMin = route.duration / sf / 60;
+    const distKm = route.distance / 1000;
+
+    return { layer, etaMin, distKm, avgFactor: null };
 
   } catch (_) {
     const layer = L.polyline([[fromLat, fromLon],[toLat, toLon]], {
@@ -569,15 +556,16 @@ async function fetchWithTimeout(url, options, timeoutMs = 8000) {
 function computeInstantETAs(destLat, destLon) {
   // Grid ETAs — synchronous, no network, instant
   let unitETAs = [];
-  if (typeof GRID_ETA_DATA !== 'undefined') {
+  if (typeof GRID_ETAS !== 'undefined') {
     unitETAs = computeGridETAs(destLat, destLon, allUnits);
   }
   // Seed any units missing from grid with straight-line estimate
   allUnits.forEach(u => {
     if (!unitETAs.find(e => e.name === u.name)) {
+      const sf = SPEED_FACTOR_BY_TYPE[u.subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
       unitETAs.push({
         ...u,
-        etaMin: estimateETA(destLat, destLon, u),
+        etaMin: estimateETA(destLat, destLon, u, sf),
         distKm: haversineKm(destLat, destLon, u.lat, u.lon) * 1.45,
         source: 'estimate'
       });
@@ -627,7 +615,7 @@ function refineWithORS(destLat, destLon) {
       state.lastSearch.allUnitETAs.sort((a, b) => a.etaMin - b.etaMin);
     }
     if (orsHosps) state.lastSearch.allHospETAs = orsHosps;
-    showStatus('VMER+SIV · ORS ✓ — AEM a carregar…');
+    showStatus('VMER+SIV · OSRM ✓ — AEM a carregar…');
     renderResults();
 
     // Stage 2: AEM
@@ -645,10 +633,9 @@ function refineWithORS(destLat, destLon) {
 }
 
 function computeGridETAs(destLat, destLon, units) {
-  if (!GRID_ETA_DATA?.destinations || !GRID_ETA_DATA?.origins) return [];
-  const dests   = GRID_ETA_DATA.destinations;
-  const origins = GRID_ETA_DATA.origins;
-  const matrix  = GRID_ETA_DATA.durations;
+  if (!GRID_ETAS?.destinations || !GRID_ETAS?.etas) return [];
+  const dests = GRID_ETAS.destinations;
+  const etas  = GRID_ETAS.etas;
 
   // 3 nearest grid destination points
   const sorted = dests
@@ -658,20 +645,20 @@ function computeGridETAs(destLat, destLon, units) {
 
   const results = [];
   units.forEach(unit => {
-    const oIdx = origins.findIndex(o => o.name === unit.name);
-    if (oIdx < 0) return;
+    const unitEtas = etas[unit.name];
+    if (!unitEtas) return;
 
     let sumW = 0, sumETA = 0;
     sorted.forEach(n => {
-      const w = 1 / Math.max(n.d, 0.0001);
-      const sec = matrix[n.i]?.[oIdx];
-      if (sec == null) return;
-      sumW += w; sumETA += w * sec;
+      const w   = 1 / Math.max(n.d, 0.0001);
+      const val = unitEtas[n.i];
+      if (val == null) return;
+      sumW += w; sumETA += w * val;
     });
     if (sumW === 0) return;
 
     const sf     = SPEED_FACTOR_BY_TYPE[unit.subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
-    const etaMin = (sumETA / sumW) / sf / 60;
+    const etaMin = (sumETA / sumW) / sf;  // values are in minutes, just apply speed factor
     const distKm = haversineKm(destLat, destLon, unit.lat, unit.lon) * 1.45;
     results.push({ ...unit, etaMin, distKm, source: 'grid' });
   });
@@ -681,38 +668,28 @@ function computeGridETAs(destLat, destLon, units) {
 async function computeORSETAs(destLat, destLon, units) {
   if (units.length === 0) return [];
   try {
-    // Index 0 = search point; 1..N = units
-    // sources = units, destination = search point → time FROM unit TO incident
-    const locations    = [[destLon, destLat], ...units.map(u => [u.lon, u.lat])];
-    const unitIndices  = units.map((_, i) => i + 1);
-    const resp = await fetchWithTimeout(`${ORS_BASE}/matrix/driving-car`, {
-      method: 'POST',
-      headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        locations,
-        sources:      unitIndices,   // each unit is a source
-        destinations: [0],           // search point is the destination
-        metrics: ['duration', 'distance']
-      })
-    }, 10000);
-    if (!resp.ok) throw new Error('ORS matrix ' + resp.status);
+    // Index 0 = search point; 1..N = units (sources → destination 0)
+    const coords = [[destLon, destLat], ...units.map(u => [u.lon, u.lat])]
+      .map(([lon, lat]) => `${lon},${lat}`).join(';');
+    const srcIds = units.map((_, i) => i + 1).join(';');
+    const url    = `${OSRM_BASE}/table/v1/driving/${coords}?sources=${srcIds}&destinations=0&annotations=duration`;
+    const resp   = await fetchWithTimeout(url, {}, 10000);
+    if (!resp.ok) throw new Error('OSRM table ' + resp.status);
     const data = await resp.json();
-    // Response: durations[i][0] = duration from unit i to search point
+    if (data.code !== 'Ok') throw new Error('OSRM code: ' + data.code);
+    // durations[i][0] = seconds from unit i to search point
     return units.map((u, i) => {
-      const sec  = data.durations?.[i]?.[0]  ?? null;
-      const dist = data.distances?.[i]?.[0]  ?? null;
-      const sf   = SPEED_FACTOR_BY_TYPE[u.subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
-      const etaMin = sec  != null ? sec  / sf / 60 : estimateETA(destLat, destLon, u, sf);
-      const distKm = dist != null ? dist / 1000    : haversineKm(destLat, destLon, u.lat, u.lon) * 1.45;
+      const sec    = data.durations?.[i]?.[0] ?? null;
+      const sf     = SPEED_FACTOR_BY_TYPE[u.subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
+      const etaMin = sec != null ? sec / sf / 60 : estimateETA(destLat, destLon, u, sf);
+      const distKm = haversineKm(destLat, destLon, u.lat, u.lon) * 1.45;
       return { ...u, etaMin, distKm, source: sec != null ? 'ors' : 'estimate' };
     });
   } catch (_) {
-    return units.map(u => ({
-      ...u,
-      etaMin: estimateETA(destLat, destLon, u),
-      distKm: haversineKm(destLat, destLon, u.lat, u.lon) * 1.45,
-      source: 'estimate'
-    }));
+    return units.map(u => {
+      const sf = SPEED_FACTOR_BY_TYPE[u.subGroup] ?? SPEED_FACTOR_BY_TYPE.estimate;
+      return { ...u, etaMin: estimateETA(destLat, destLon, u, sf), distKm: haversineKm(destLat, destLon, u.lat, u.lon) * 1.45, source: 'estimate' };
+    });
   }
 }
 
@@ -728,27 +705,21 @@ async function computeHospitalETAs(destLat, destLon) {
 
   try {
     // sources = hospitals → destination = search point (time from hospital to incident)
-    const locations    = [[destLon, destLat], ...candidates.map(h => [h.lon, h.lat])];
-    const hospIndices  = candidates.map((_, i) => i + 1);
-    const resp = await fetchWithTimeout(`${ORS_BASE}/matrix/driving-car`, {
-      method: 'POST',
-      headers: { 'Authorization': ORS_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        locations,
-        sources:      hospIndices,
-        destinations: [0],
-        metrics: ['duration', 'distance']
-      })
-    }, 10000);
+    const coords  = [[destLon, destLat], ...candidates.map(h => [h.lon, h.lat])]
+      .map(([lon, lat]) => `${lon},${lat}`).join(';');
+    const srcIds  = candidates.map((_, i) => i + 1).join(';');
+    const url     = `${OSRM_BASE}/table/v1/driving/${coords}?sources=${srcIds}&destinations=0&annotations=duration`;
+    const resp    = await fetchWithTimeout(url, {}, 10000);
     if (resp.ok) {
       const data = await resp.json();
-      candidates.forEach((h, i) => {
-        const sec  = data.durations?.[i]?.[0] ?? null;
-        const dist = data.distances?.[i]?.[0] ?? null;
-        h.etaMin = sec  != null ? sec  / HOSPITAL_SPEED_FACTOR  / 60 : estimateETA(destLat, destLon, h, HOSPITAL_SPEED_FACTOR);
-        h.distKm = dist != null ? dist / 1000                         : h.distKm * 1.45;
-        h.source = sec != null ? 'ors' : 'estimate';
-      });
+      if (data.code === 'Ok') {
+        candidates.forEach((h, i) => {
+          const sec = data.durations?.[i]?.[0] ?? null;
+          h.etaMin  = sec != null ? sec / HOSPITAL_SPEED_FACTOR / 60 : estimateETA(destLat, destLon, h, HOSPITAL_SPEED_FACTOR);
+          h.distKm  = h.distKm * 1.45;
+          h.source  = sec != null ? 'ors' : 'estimate';
+        });
+      } else { throw new Error('OSRM code: ' + data.code); }
     } else {
       candidates.forEach(h => {
         h.etaMin = estimateETA(destLat, destLon, h, HOSPITAL_SPEED_FACTOR);
@@ -758,7 +729,7 @@ async function computeHospitalETAs(destLat, destLon) {
     }
   } catch (_) {
     candidates.forEach(h => {
-      h.etaMin = estimateETA(destLat, destLon, h);
+      h.etaMin = estimateETA(destLat, destLon, h, HOSPITAL_SPEED_FACTOR);
       h.distKm = h.distKm * 1.45;
       h.source = 'estimate';
     });
